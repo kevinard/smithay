@@ -349,10 +349,14 @@ impl<D: SeatHandler + 'static> TouchHandle<D> {
     {
         let mut grab = self.arc.grab.lock().unwrap();
 
-        // If this grab is associated with a surface that is no longer alive, discard it
+        // A grab may depend on more than its originating surface.
         if let Some(Grab { serial: _, handler }) = &mut *grab
-            && let Some((focus, _)) = &handler.start_data().focus
-            && !focus.alive()
+            && (!handler.is_alive()
+                || handler
+                    .start_data()
+                    .focus
+                    .as_ref()
+                    .is_some_and(|(focus, _)| !focus.alive()))
         {
             handler.unset(data);
             *grab = None;

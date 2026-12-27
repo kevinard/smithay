@@ -79,7 +79,10 @@ use std::{
     cell::{Ref, RefCell},
     collections::HashMap,
     os::unix::io::OwnedFd,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use smallvec::SmallVec;
@@ -205,11 +208,26 @@ struct WlOfferState {
     accepted: bool,
     finished: bool,
     chosen_action: WlDndAction,
+    /// Offers of this drag the client has not destroyed yet, one per bound `wl_data_device`
+    remaining: usize,
+}
+
+impl WlOfferState {
+    /// The client destroyed one of its offers. Returns whether that abandons a performed drop.
+    ///
+    /// A client with several data devices receives an offer on each of them, but only answers
+    /// on one. Destroying the others says nothing about the transfer it still works on.
+    fn offer_destroyed(&mut self, negotiated: bool) -> bool {
+        self.remaining = self.remaining.saturating_sub(1);
+        self.dropped && !self.finished && (negotiated || self.remaining == 0)
+    }
 }
 
 struct WlDndDataOffer<S: Source> {
     state: Arc<Mutex<WlOfferState>>,
     source: Mutex<Option<Arc<S>>>,
+    /// The client answered on this offer (`accept` or `set_actions`)
+    negotiated: AtomicBool,
 }
 
 impl<D, S> ObjectData<D> for WlDndDataOffer<S>
@@ -254,10 +272,12 @@ fn handle_dnd<D, S>(
     S: Source,
 {
     use self::wl_data_offer::Request;
+    let negotiated = &data.negotiated;
     let mut source = data.source.lock().unwrap();
     let mut data = data.state.lock().unwrap();
     match request {
         Request::Accept { mime_type, .. } => {
+            negotiated.store(true, Ordering::Relaxed);
             if let Some(source) = source.as_ref() {
                 data.accepted = match &mime_type {
                     Some(mtype) => source
@@ -292,7 +312,7 @@ fn handle_dnd<D, S>(
             }
         }
         Request::Destroy => {
-            if data.dropped && !data.finished {
+            if data.offer_destroyed(negotiated.load(Ordering::Relaxed)) {
                 if let Some(source) = source.as_ref() {
                     source.cancel();
                 }
@@ -323,6 +343,7 @@ fn handle_dnd<D, S>(
             dnd_actions,
             preferred_action,
         } => {
+            negotiated.store(true, Ordering::Relaxed);
             if let Some(source) = source.as_ref() {
                 let dnd_actions = dnd_actions.into_result().unwrap_or(WlDndAction::None);
                 let preferred_action = preferred_action.into_result().unwrap_or(WlDndAction::None);
@@ -440,6 +461,7 @@ impl<D: SeatHandler + DataDeviceHandler + 'static> DndFocus<D> for WlSurface {
             accepted: true,
             finished: false,
             chosen_action: WlDndAction::empty(),
+            remaining: 0,
         }));
 
         if source.is_client_local(self) {
@@ -467,9 +489,11 @@ impl<D: SeatHandler + DataDeviceHandler + 'static> DndFocus<D> for WlSurface {
                         Arc::new(WlDndDataOffer {
                             state: offer_state.clone(),
                             source: Mutex::new(Some(source.clone())),
+                            negotiated: AtomicBool::new(false),
                         }),
                     )
                     .unwrap();
+                offer_state.lock().unwrap().remaining += 1;
                 let offer = WlDataOffer::from_id(dh, offer).unwrap();
 
                 // advertize the offer to the client
@@ -842,5 +866,44 @@ mod handlers {
                 _ => unreachable!(),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dropped(remaining: usize) -> WlOfferState {
+        WlOfferState {
+            active: true,
+            dropped: true,
+            accepted: true,
+            finished: false,
+            chosen_action: WlDndAction::Copy,
+            remaining,
+        }
+    }
+
+    #[test]
+    fn destroying_an_unanswered_offer_keeps_the_performed_drop() {
+        let mut state = dropped(2);
+        assert!(!state.offer_destroyed(false));
+        assert!(state.offer_destroyed(true));
+    }
+
+    #[test]
+    fn abandoning_the_answered_or_the_last_offer_cancels_the_drop() {
+        assert!(dropped(2).offer_destroyed(true));
+        assert!(dropped(1).offer_destroyed(false));
+    }
+
+    #[test]
+    fn a_finished_or_not_yet_performed_drop_is_never_cancelled() {
+        let mut finished = dropped(1);
+        finished.finished = true;
+        assert!(!finished.offer_destroyed(true));
+        let mut hovering = dropped(1);
+        hovering.dropped = false;
+        assert!(!hovering.offer_destroyed(true));
     }
 }
